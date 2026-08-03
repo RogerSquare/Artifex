@@ -1,77 +1,65 @@
-import { useState, useRef, useCallback, useEffect } from 'react'
+import { useState, useRef, useCallback } from 'react'
 import { UploadSimple, X, CheckCircle, WarningCircle, Image, CircleNotch, Copy } from '@phosphor-icons/react'
-import { API_URL } from '../config'
+import { ACCEPTED_ATTR, filterAcceptedFiles, uploadFilesInBatches } from '../lib/uploadImages'
 
-const ACCEPTED = '.png,.jpg,.jpeg,.webp,.mp4,.webm,.mov'
-const MAX_FILE_SIZE = 500 * 1024 * 1024
+function toEntries(files) {
+  return filterAcceptedFiles(files).map(file => ({
+    file,
+    preview: URL.createObjectURL(file),
+    status: 'pending',
+    result: null,
+  }))
+}
 
 export default function UploadZone({ onClose, onUploadComplete, authHeaders = {}, initialFiles }) {
-  const [files, setFiles] = useState([])
+  // Pasted files seed the list on mount. Done as a lazy initializer rather than
+  // an effect — the modal is unmounted while closed, so there is no later
+  // `initialFiles` change to react to, and setState-in-effect cascades renders.
+  const [files, setFiles] = useState(() => initialFiles ? toEntries(initialFiles) : [])
   const [dragOver, setDragOver] = useState(false)
   const [uploading, setUploading] = useState(false)
   const inputRef = useRef(null)
-  const initialProcessed = useRef(false)
 
   const addFiles = useCallback((newFiles) => {
-    const valid = Array.from(newFiles).filter(f => {
-      const ext = f.name.toLowerCase().split('.').pop()
-      return ['png', 'jpg', 'jpeg', 'webp', 'mp4', 'webm', 'mov'].includes(ext) && f.size <= MAX_FILE_SIZE
-    })
-    setFiles(prev => [...prev, ...valid.map(file => ({ file, preview: URL.createObjectURL(file), status: 'pending', result: null }))])
+    setFiles(prev => [...prev, ...toEntries(newFiles)])
   }, [])
 
   const removeFile = useCallback((index) => {
     setFiles(prev => { const next = [...prev]; if (next[index].preview) URL.revokeObjectURL(next[index].preview); next.splice(index, 1); return next })
   }, [])
 
-  // Pre-populate with pasted files on mount
-  useEffect(() => {
-    if (initialFiles && initialFiles.length > 0 && !initialProcessed.current) {
-      initialProcessed.current = true
-      addFiles(initialFiles)
-    }
-  }, [initialFiles, addFiles])
-
   const handleDrop = (e) => { e.preventDefault(); setDragOver(false); if (e.dataTransfer.files.length > 0) addFiles(e.dataTransfer.files) }
   const handleFileSelect = (e) => { if (e.target.files.length > 0) addFiles(e.target.files); e.target.value = '' }
 
   const handleUpload = async () => {
-    const pending = files.filter(f => f.status === 'pending')
+    // Track each pending entry's index in `files` so results map back by
+    // position. Matching by filename cross-assigned status between two files
+    // sharing a name in the same batch.
+    const pending = files
+      .map((entry, index) => ({ entry, index }))
+      .filter(({ entry }) => entry.status === 'pending')
     if (pending.length === 0) return
     setUploading(true)
 
-    for (let i = 0; i < pending.length; i += 5) {
-      const batch = pending.slice(i, i + 5)
-      const batchNames = batch.map(entry => entry.file.name)
-      const formData = new FormData()
-      batch.forEach(entry => {
-        formData.append('images', entry.file)
-        // Original file timestamp — the backend uses it as the grid sort date
-        formData.append('last_modified', String(entry.file.lastModified || ''))
-      })
+    const indices = pending.map(p => p.index)
 
-      setFiles(prev => prev.map(f => batchNames.includes(f.file.name) && f.status === 'pending' ? { ...f, status: 'uploading' } : f))
-
-      try {
-        const res = await fetch(`${API_URL}/images/upload`, { method: 'POST', body: formData, headers: authHeaders })
-        const data = await res.json()
-        if (res.ok) {
-          setFiles(prev => prev.map(f => {
-            const batchIdx = batchNames.indexOf(f.file.name)
-            if (batchIdx === -1 || f.status !== 'uploading') return f
-            const result = data.images?.[batchIdx]
-            if (!result) return { ...f, status: 'error', result: { error: 'No result' } }
-            if (result.duplicate) return { ...f, status: 'duplicate', result }
-            if (result.error) return { ...f, status: 'error', result }
-            return { ...f, status: 'done', result }
-          }))
-        } else {
-          setFiles(prev => prev.map(f => batchNames.includes(f.file.name) && f.status === 'uploading' ? { ...f, status: 'error', result: { error: data.error || 'UploadSimple failed' } } : f))
-        }
-      } catch (err) {
-        setFiles(prev => prev.map(f => batchNames.includes(f.file.name) && f.status === 'uploading' ? { ...f, status: 'error', result: { error: err.message } } : f))
-      }
-    }
+    await uploadFilesInBatches(pending.map(p => p.entry.file), {
+      authHeaders,
+      onBatchStart: (offset, count) => {
+        const inBatch = new Set(indices.slice(offset, offset + count))
+        setFiles(prev => prev.map((f, i) => inBatch.has(i) ? { ...f, status: 'uploading' } : f))
+      },
+      onBatchResult: (offset, outcomes) => {
+        setFiles(prev => {
+          const next = [...prev]
+          outcomes.forEach((outcome, i) => {
+            const target = indices[offset + i]
+            if (next[target]) next[target] = { ...next[target], status: outcome.status, result: outcome.result }
+          })
+          return next
+        })
+      },
+    })
 
     setUploading(false)
     onUploadComplete?.()
@@ -111,7 +99,7 @@ export default function UploadZone({ onClose, onUploadComplete, authHeaders = {}
               {dragOver ? 'Drop to upload' : 'Drop images here'}
             </p>
             <p className="text-[13px] text-text-muted">or click to browse — images and videos</p>
-            <input ref={inputRef} type="file" accept={ACCEPTED} multiple onChange={handleFileSelect} className="hidden" />
+            <input ref={inputRef} type="file" accept={ACCEPTED_ATTR} multiple onChange={handleFileSelect} className="hidden" />
           </div>
 
           {files.length > 0 && (

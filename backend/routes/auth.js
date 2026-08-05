@@ -9,8 +9,46 @@ const crypto = require('crypto');
 const { getDb } = require('../db');
 const { requireAuth, JWT_SECRET } = require('../lib/authMiddleware');
 const audit = require('../lib/audit');
+const twoFactor = require('../lib/twoFactor');
+const { encryptSecret, decryptSecret, EncryptionKeyMissingError } = require('../lib/secretCrypto');
 
 const router = express.Router();
+
+/**
+ * Re-authenticate the caller by password before a sensitive account change.
+ * Returns the user row on success, or null after sending a 401.
+ */
+async function reauthenticate(req, res) {
+  const db = getDb();
+  const user = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
+  if (!user) {
+    res.status(404).json({ error: 'User not found' });
+    return null;
+  }
+
+  const valid = req.body?.password && (await bcrypt.compare(req.body.password, user.password_hash));
+  if (!valid) {
+    res.status(401).json({ error: 'Password is incorrect' });
+    return null;
+  }
+  return user;
+}
+
+/**
+ * Translate a missing/!malformed encryption key into a 503 rather than a 500.
+ * Enrollment is refused outright rather than silently falling back to a weaker
+ * key — see feat-2fa-totp-001 decision 5.
+ */
+function handleTwoFactorError(error, req, res) {
+  if (error instanceof EncryptionKeyMissingError) {
+    return res.status(503).json({
+      error: 'Two-factor authentication is not configured on this instance. Set ARTIFEX_ENCRYPTION_KEY.',
+    });
+  }
+  const logger = require('../lib/logger');
+  logger.error(error.message, { stack: error.stack, path: req.path });
+  return res.status(500).json({ error: 'An internal error occurred' });
+}
 
 /**
  * Validate password strength.
@@ -139,11 +177,95 @@ router.post('/login', async (req, res) => {
 // GET /api/auth/me — get current user from token
 router.get('/me', requireAuth, (req, res) => {
   const db = getDb();
-  const user = db.prepare('SELECT id, username, display_name, avatar, role, created_at, storage_quota_bytes, storage_used_bytes FROM users WHERE id = ?').get(req.user.id);
+  const user = db.prepare('SELECT id, username, display_name, avatar, role, created_at, storage_quota_bytes, storage_used_bytes, totp_enabled FROM users WHERE id = ?').get(req.user.id);
   if (!user) {
     return res.status(404).json({ error: 'User not found' });
   }
-  res.json(user);
+  res.json({ ...user, totp_enabled: !!user.totp_enabled });
+});
+
+// POST /api/auth/2fa/enroll — begin enrollment; returns a secret to scan.
+// The secret is stored as *pending* only: it becomes live at /2fa/activate,
+// once the user has proved their authenticator is in sync.
+router.post('/2fa/enroll', requireAuth, async (req, res) => {
+  try {
+    const user = await reauthenticate(req, res);
+    if (!user) return undefined;
+
+    if (user.totp_enabled) {
+      return res.status(409).json({ error: 'Two-factor authentication is already enabled' });
+    }
+
+    const secret = twoFactor.generateSecret();
+    const uri = twoFactor.buildUri(secret, user.username);
+
+    getDb()
+      .prepare('UPDATE users SET totp_pending_secret_encrypted = ? WHERE id = ?')
+      .run(encryptSecret(secret), user.id);
+
+    return res.json({
+      otpauth_uri: uri,
+      manual_key: secret,
+      qr_data_uri: await twoFactor.buildQrDataUri(uri),
+    });
+  } catch (error) {
+    return handleTwoFactorError(error, req, res);
+  }
+});
+
+// POST /api/auth/2fa/activate — confirm the pending secret with a live code.
+router.post('/2fa/activate', requireAuth, async (req, res) => {
+  try {
+    const db = getDb();
+    const user = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
+    if (!user) return res.status(404).json({ error: 'User not found' });
+
+    if (user.totp_enabled) {
+      return res.status(409).json({ error: 'Two-factor authentication is already enabled' });
+    }
+    if (!user.totp_pending_secret_encrypted) {
+      return res.status(400).json({ error: 'Start enrollment before activating' });
+    }
+
+    const secret = decryptSecret(user.totp_pending_secret_encrypted);
+    const { valid, step } = twoFactor.verifyTotp(secret, user.username, req.body?.code);
+    if (!valid) {
+      return res.status(400).json({ error: 'That code is not valid. Check your authenticator and try again.' });
+    }
+
+    const codes = twoFactor.generateRecoveryCodes();
+    const hashed = await twoFactor.hashRecoveryCodes(codes);
+
+    // Promote pending -> live and seed the recovery set atomically, so a
+    // failure part-way cannot leave 2FA on with no way back in.
+    db.transaction(() => {
+      db.prepare(
+        `UPDATE users
+            SET totp_secret_encrypted = ?, totp_pending_secret_encrypted = NULL,
+                totp_enabled = 1, totp_activated_at = datetime('now'), totp_last_step = ?
+          WHERE id = ?`
+      ).run(user.totp_pending_secret_encrypted, step, user.id);
+
+      db.prepare('DELETE FROM recovery_codes WHERE user_id = ?').run(user.id);
+      const insert = db.prepare(
+        'INSERT INTO recovery_codes (user_id, code_prefix, code_hash) VALUES (?, ?, ?)'
+      );
+      for (const { prefix, hash } of hashed) insert.run(user.id, prefix, hash);
+    })();
+
+    audit.log({
+      userId: user.id,
+      username: user.username,
+      action: '2fa.enable',
+      resourceType: 'user',
+      resourceId: user.id,
+      ip: req.ip,
+    });
+
+    return res.json({ success: true, recovery_codes: codes });
+  } catch (error) {
+    return handleTwoFactorError(error, req, res);
+  }
 });
 
 // PUT /api/auth/profile — update own profile (bio, display_name)

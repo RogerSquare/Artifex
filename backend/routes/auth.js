@@ -157,7 +157,20 @@ router.post('/login', async (req, res) => {
       return res.status(403).json({ error: 'Account is disabled. Contact an administrator.' });
     }
 
-    // Track last login
+    // Second factor, if the account has one. This branch sits *after* the
+    // password check so a wrong password looks identical whether or not the
+    // account has 2FA enabled.
+    if (user.totp_enabled) {
+      twoFactor.pruneExpiredChallenges(db);
+      return res.json({
+        requires_2fa: true,
+        challenge_token: twoFactor.createChallenge(db, user.id),
+        expires_in: twoFactor.CHALLENGE_TTL_SECONDS,
+      });
+    }
+
+    // Track last login. Only once authentication is actually complete — a
+    // half-finished 2FA login is not a login.
     db.prepare('UPDATE users SET last_login = datetime(?) WHERE id = ?').run(new Date().toISOString(), user.id);
 
     const token = jwt.sign({ id: user.id, username: user.username, role: user.role }, JWT_SECRET, { expiresIn: '7d' });

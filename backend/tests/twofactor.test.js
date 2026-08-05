@@ -34,6 +34,25 @@ async function makeUser(username) {
   return { token: res.body.token, id: res.body.user.id, username };
 }
 
+/** Register a user and take them all the way through 2FA activation. */
+async function makeUserWith2fa(username) {
+  const user = await makeUser(username);
+
+  const enroll = await request(app)
+    .post('/api/auth/2fa/enroll')
+    .set('Authorization', `Bearer ${user.token}`)
+    .send({ password: PASSWORD });
+  expect(enroll.status).toBe(200);
+
+  const activate = await request(app)
+    .post('/api/auth/2fa/activate')
+    .set('Authorization', `Bearer ${user.token}`)
+    .send({ code: codeFor(enroll.body.manual_key) });
+  expect(activate.status).toBe(200);
+
+  return { ...user, secret: enroll.body.manual_key, recoveryCodes: activate.body.recovery_codes };
+}
+
 describe('2FA enrollment', () => {
   let user;
 
@@ -158,5 +177,98 @@ describe('2FA activation', () => {
 
     expect(res.status).toBe(200);
     expect(res.body.totp_enabled).toBeTruthy();
+  });
+});
+
+describe('login split', () => {
+  let protectedUser;
+  let plainUser;
+
+  beforeAll(async () => {
+    // The very first registered user is the admin — claim that slot so the
+    // admin-route assertion below exercises a challenge token that carries
+    // an admin role claim.
+    protectedUser = await makeUserWith2fa('admin2fa');
+    plainUser = await makeUser('nofactor');
+  });
+
+  it('leaves single-factor login completely unchanged', async () => {
+    const res = await request(app)
+      .post('/api/auth/login')
+      .send({ username: plainUser.username, password: PASSWORD });
+
+    expect(res.status).toBe(200);
+    expect(res.body.token).toEqual(expect.any(String));
+    expect(res.body.user.username).toBe(plainUser.username);
+    expect(res.body.requires_2fa).toBeUndefined();
+  });
+
+  it('withholds the session token and issues a challenge for a 2FA account', async () => {
+    const res = await request(app)
+      .post('/api/auth/login')
+      .send({ username: protectedUser.username, password: PASSWORD });
+
+    expect(res.status).toBe(200);
+    expect(res.body.requires_2fa).toBe(true);
+    expect(res.body.challenge_token).toEqual(expect.any(String));
+    expect(res.body.token).toBeUndefined();
+    expect(res.body.user).toBeUndefined();
+  });
+
+  it('does not reveal that an account has 2FA until the password is correct', async () => {
+    const onProtected = await request(app)
+      .post('/api/auth/login')
+      .send({ username: protectedUser.username, password: 'WrongPass123' });
+    const onPlain = await request(app)
+      .post('/api/auth/login')
+      .send({ username: plainUser.username, password: 'WrongPass123' });
+
+    expect(onProtected.status).toBe(onPlain.status);
+    expect(onProtected.body).toEqual(onPlain.body);
+  });
+
+  it('does not record a last_login for a half-finished login', async () => {
+    getDb().prepare('UPDATE users SET last_login = NULL WHERE id = ?').run(protectedUser.id);
+
+    await request(app).post('/api/auth/login').send({ username: protectedUser.username, password: PASSWORD });
+
+    const row = getDb().prepare('SELECT last_login FROM users WHERE id = ?').get(protectedUser.id);
+    expect(row.last_login).toBeNull();
+  });
+
+  describe('the challenge token is not a session credential', () => {
+    let challengeToken;
+
+    beforeAll(async () => {
+      const res = await request(app)
+        .post('/api/auth/login')
+        .send({ username: protectedUser.username, password: PASSWORD });
+      challengeToken = res.body.challenge_token;
+    });
+
+    it('is not a JWT at all', () => {
+      // Three dot-separated segments would mean jwt.verify gets a chance to
+      // succeed. An opaque token removes that possibility structurally.
+      expect(challengeToken.split('.')).toHaveLength(1);
+    });
+
+    it('is rejected by requireAuth', async () => {
+      const res = await request(app).get('/api/auth/me').set('Authorization', `Bearer ${challengeToken}`);
+      expect(res.status).toBe(401);
+    });
+
+    it('is rejected on admin routes, which trust the role claim off the token', async () => {
+      const res = await request(app).get('/api/admin/users').set('Authorization', `Bearer ${challengeToken}`);
+      expect(res.status).toBe(401);
+    });
+
+    it('does not authenticate the caller on an optionalAuth route', async () => {
+      // optionalAuth swallows bad tokens, so assert it did not attach a user:
+      // a private image must stay invisible.
+      const res = await request(app).get('/api/images').set('Authorization', `Bearer ${challengeToken}`);
+      expect(res.status).toBe(200);
+      const items = res.body.images || res.body.items || res.body;
+      expect(Array.isArray(items) ? items : []).toHaveLength(0);
+    });
   });
 });

@@ -16,6 +16,12 @@ const PERIOD_SECONDS = 30;
 // ±1 step of drift, per RFC 6238 §5.2. Wider windows multiply the guess space.
 const DRIFT_STEPS = 1;
 
+// A login challenge is a short-lived credential — long enough to fetch a code
+// from a phone, short enough that a stolen one is near-useless.
+const CHALLENGE_TTL_SECONDS = 300;
+// Failed code attempts allowed against one challenge before it is destroyed.
+const MAX_CHALLENGE_ATTEMPTS = 5;
+
 const RECOVERY_CODE_COUNT = 10;
 const RECOVERY_GROUP_LEN = 5;
 const RECOVERY_PREFIX_LEN = RECOVERY_GROUP_LEN;
@@ -130,9 +136,47 @@ async function hashRecoveryCodes(codes) {
   );
 }
 
+/**
+ * Hash a challenge token for storage. The token is a high-entropy random
+ * bearer credential, not a password, so a plain SHA-256 is the right tool —
+ * a KDF would buy nothing and cost latency on every login.
+ */
+function hashChallengeToken(token) {
+  return crypto.createHash('sha256').update(String(token)).digest('hex');
+}
+
+/**
+ * Issue a login challenge and return the plaintext token.
+ *
+ * Deliberately opaque rather than a JWT: jwt.verify cannot succeed on it, so
+ * requireAuth and optionalAuth reject it without either function needing to
+ * learn about token types.
+ */
+function createChallenge(db, userId) {
+  const token = crypto.randomBytes(32).toString('hex');
+
+  db.prepare('DELETE FROM totp_challenges WHERE user_id = ?').run(userId);
+  db.prepare(
+    `INSERT INTO totp_challenges (token_hash, user_id, expires_at)
+     VALUES (?, ?, datetime('now', ?))`
+  ).run(hashChallengeToken(token), userId, `+${CHALLENGE_TTL_SECONDS} seconds`);
+
+  return token;
+}
+
+/** Remove challenges that are past their expiry. Cheap; run opportunistically. */
+function pruneExpiredChallenges(db) {
+  db.prepare("DELETE FROM totp_challenges WHERE expires_at <= datetime('now')").run();
+}
+
 module.exports = {
   ISSUER,
   PERIOD_SECONDS,
+  CHALLENGE_TTL_SECONDS,
+  MAX_CHALLENGE_ATTEMPTS,
+  hashChallengeToken,
+  createChallenge,
+  pruneExpiredChallenges,
   RECOVERY_CODE_COUNT,
   generateSecret,
   buildUri,

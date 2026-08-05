@@ -6,9 +6,17 @@
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
+const crypto = require('crypto');
 
-// Set test DB path BEFORE any module loads
-const TEST_DB = path.join(os.tmpdir(), `artifex-test-${Date.now()}.db`);
+// Set test DB path BEFORE any module loads.
+// Date.now() alone collides: Jest runs suites in parallel workers, and two
+// starting in the same millisecond would share one database and corrupt each
+// other's fixtures. Adding the worker pid and random bytes makes the path
+// unique per suite.
+const TEST_DB = path.join(
+  os.tmpdir(),
+  `artifex-test-${Date.now()}-${process.pid}-${crypto.randomBytes(4).toString('hex')}.db`
+);
 process.env.ARTIFEX_DB_PATH = TEST_DB;
 process.env.NODE_ENV = 'test';
 

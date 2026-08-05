@@ -146,6 +146,14 @@ const initDb = () => {
   addColumnIfMissing('images', 'original_created_at', 'TEXT');
   // Model confidence per applied tag (1.0 for metadata/manual sources)
   addColumnIfMissing('image_tags', 'confidence', 'REAL');
+  // Two-factor auth (TOTP). The pending secret is kept separate from the live
+  // one so an abandoned enrollment can never clobber a working authenticator.
+  addColumnIfMissing('users', 'totp_secret_encrypted', 'TEXT');
+  addColumnIfMissing('users', 'totp_pending_secret_encrypted', 'TEXT');
+  addColumnIfMissing('users', 'totp_enabled', 'INTEGER DEFAULT 0');
+  addColumnIfMissing('users', 'totp_activated_at', 'TEXT');
+  // Highest TOTP time-step already accepted — blocks replay inside a code's window.
+  addColumnIfMissing('users', 'totp_last_step', 'INTEGER');
 
   // Create indexes (safe to run after migrations)
   db.exec(`
@@ -205,6 +213,40 @@ const initDb = () => {
     CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_audit_user ON audit_logs(user_id);
     CREATE INDEX IF NOT EXISTS idx_audit_action ON audit_logs(action);
+  `);
+
+  // Two-factor auth: single-use recovery codes.
+  // code_prefix is a non-secret lookup handle, unique per user, so a login
+  // attempt selects one row and performs one hash comparison rather than
+  // bcrypt-comparing every outstanding code.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS recovery_codes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL,
+      code_prefix TEXT NOT NULL,
+      code_hash TEXT NOT NULL,
+      used_at TEXT,
+      created_at TEXT DEFAULT (datetime('now')),
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_recovery_lookup ON recovery_codes(user_id, code_prefix);
+  `);
+
+  // Two-factor auth: short-lived login challenges issued between the password
+  // step and the code step. Deliberately NOT a JWT — an opaque token cannot
+  // pass jwt.verify, so requireAuth/optionalAuth reject it with no changes to
+  // either. Only the SHA-256 of the token is stored.
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS totp_challenges (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      token_hash TEXT NOT NULL UNIQUE,
+      user_id INTEGER NOT NULL,
+      attempts INTEGER DEFAULT 0,
+      expires_at TEXT NOT NULL,
+      created_at TEXT DEFAULT (datetime('now')),
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_totp_challenge_expiry ON totp_challenges(expires_at);
   `);
 
   // Job queue table for background ML tasks

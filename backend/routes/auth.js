@@ -187,6 +187,53 @@ router.post('/login', async (req, res) => {
   }
 });
 
+// POST /api/auth/2fa/disable — turn 2FA off. Requires password AND a second
+// factor, so a stolen session alone cannot strip the protection.
+router.post('/2fa/disable', requireAuth, async (req, res) => {
+  try {
+    const user = await reauthenticate(req, res);
+    if (!user) return undefined;
+
+    if (!user.totp_enabled) {
+      return res.status(400).json({ error: 'Two-factor authentication is not enabled' });
+    }
+
+    const db = getDb();
+    const code = req.body?.code;
+    const accepted = twoFactor.looksLikeRecoveryCode(code)
+      ? await twoFactor.consumeRecoveryCode(db, user.id, code)
+      : twoFactor.verifyTotp(decryptSecret(user.totp_secret_encrypted), user.username, code).valid;
+
+    if (!accepted) {
+      return res.status(400).json({ error: 'That code is not valid. Check your authenticator and try again.' });
+    }
+
+    db.transaction(() => {
+      db.prepare(
+        `UPDATE users
+            SET totp_secret_encrypted = NULL, totp_pending_secret_encrypted = NULL,
+                totp_enabled = 0, totp_activated_at = NULL, totp_last_step = NULL
+          WHERE id = ?`
+      ).run(user.id);
+      db.prepare('DELETE FROM recovery_codes WHERE user_id = ?').run(user.id);
+      db.prepare('DELETE FROM totp_challenges WHERE user_id = ?').run(user.id);
+    })();
+
+    audit.log({
+      userId: user.id,
+      username: user.username,
+      action: '2fa.disable',
+      resourceType: 'user',
+      resourceId: user.id,
+      ip: req.ip,
+    });
+
+    return res.json({ success: true });
+  } catch (error) {
+    return handleTwoFactorError(error, req, res);
+  }
+});
+
 // POST /api/auth/2fa/recovery-codes — reissue the recovery set.
 // Gated on password *and* a live code: whoever holds this endpoint can lock
 // the real owner out of their own fallback.

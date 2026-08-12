@@ -66,15 +66,60 @@ router.get('/users', (req, res) => {
   try {
     const db = getDb();
     const users = db.prepare(`
-      SELECT u.id, u.username, u.display_name, u.role, u.disabled, u.created_at, u.last_login,
+      SELECT u.id, u.username, u.display_name, u.role, u.disabled, u.created_at, u.last_login, u.totp_enabled,
         (SELECT COUNT(*) FROM images WHERE user_id = u.id) as image_count,
         (SELECT COALESCE(SUM(file_size), 0) FROM images WHERE user_id = u.id) as storage_used
       FROM users u ORDER BY u.created_at DESC
     `).all();
 
-    res.json(users);
+    res.json(users.map((u) => ({ ...u, totp_enabled: !!u.totp_enabled })));
   } catch (error) {
     const logger = require("../lib/logger"); logger.error(error.message, { stack: error.stack, path: req.path }); res.status(500).json({ error: "An internal error occurred" });
+  }
+});
+
+// POST /api/admin/users/:id/2fa/reset — clear a locked-out user's 2FA.
+// Gated on the admin's own password: an unattended admin session should not be
+// enough to strip another account's second factor.
+router.post('/users/:id/2fa/reset', async (req, res) => {
+  try {
+    const db = getDb();
+    const admin = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
+    const validPassword = req.body?.password && (await bcrypt.compare(req.body.password, admin.password_hash));
+    if (!validPassword) {
+      return res.status(401).json({ error: 'Password is incorrect' });
+    }
+
+    const target = db.prepare('SELECT id, username FROM users WHERE id = ?').get(req.params.id);
+    if (!target) {
+      return res.status(404).json({ error: 'User not found' });
+    }
+
+    db.transaction(() => {
+      db.prepare(
+        `UPDATE users
+            SET totp_secret_encrypted = NULL, totp_pending_secret_encrypted = NULL,
+                totp_enabled = 0, totp_activated_at = NULL, totp_last_step = NULL
+          WHERE id = ?`
+      ).run(target.id);
+      db.prepare('DELETE FROM recovery_codes WHERE user_id = ?').run(target.id);
+      db.prepare('DELETE FROM totp_challenges WHERE user_id = ?').run(target.id);
+    })();
+
+    audit.log({
+      userId: admin.id,
+      username: admin.username,
+      action: '2fa.admin_reset',
+      resourceType: 'user',
+      resourceId: target.id,
+      details: `reset 2FA for ${target.username}`,
+      ip: req.ip,
+    });
+
+    return res.json({ success: true });
+  } catch (error) {
+    const logger = require("../lib/logger"); logger.error(error.message, { stack: error.stack, path: req.path });
+    return res.status(500).json({ error: "An internal error occurred" });
   }
 });
 

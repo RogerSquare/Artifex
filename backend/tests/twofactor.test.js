@@ -534,3 +534,141 @@ describe('recovery code regeneration', () => {
     expect(stale.status).toBe(401);
   });
 });
+
+describe('disabling 2FA', () => {
+  let user;
+
+  beforeEach(async () => {
+    user = await makeUserWith2fa(`disabler-${Math.floor(Math.random() * 1e9)}`);
+    getDb().prepare('UPDATE users SET totp_last_step = NULL WHERE id = ?').run(user.id);
+  });
+
+  it('refuses without the password', async () => {
+    const res = await request(app)
+      .post('/api/auth/2fa/disable')
+      .set('Authorization', `Bearer ${user.token}`)
+      .send({ password: 'WrongPass123', code: codeFor(user.secret) });
+
+    expect(res.status).toBe(401);
+    expect(getDb().prepare('SELECT totp_enabled FROM users WHERE id = ?').get(user.id).totp_enabled).toBeTruthy();
+  });
+
+  it('refuses without a valid code, even with the right password', async () => {
+    const res = await request(app)
+      .post('/api/auth/2fa/disable')
+      .set('Authorization', `Bearer ${user.token}`)
+      .send({ password: PASSWORD, code: '000000' });
+
+    expect(res.status).toBe(400);
+    expect(getDb().prepare('SELECT totp_enabled FROM users WHERE id = ?').get(user.id).totp_enabled).toBeTruthy();
+  });
+
+  it('wipes the secret and every recovery code', async () => {
+    const res = await request(app)
+      .post('/api/auth/2fa/disable')
+      .set('Authorization', `Bearer ${user.token}`)
+      .send({ password: PASSWORD, code: codeFor(user.secret) });
+
+    expect(res.status).toBe(200);
+
+    const row = getDb()
+      .prepare('SELECT totp_enabled, totp_secret_encrypted, totp_last_step FROM users WHERE id = ?')
+      .get(user.id);
+    expect(row.totp_enabled).toBeFalsy();
+    expect(row.totp_secret_encrypted).toBeNull();
+    expect(row.totp_last_step).toBeNull();
+
+    expect(getDb().prepare('SELECT * FROM recovery_codes WHERE user_id = ?').all(user.id)).toHaveLength(0);
+  });
+
+  it('accepts a recovery code in place of a TOTP code', async () => {
+    const res = await request(app)
+      .post('/api/auth/2fa/disable')
+      .set('Authorization', `Bearer ${user.token}`)
+      .send({ password: PASSWORD, code: user.recoveryCodes[0] });
+
+    expect(res.status).toBe(200);
+  });
+
+  it('returns the account to single-step login', async () => {
+    await request(app)
+      .post('/api/auth/2fa/disable')
+      .set('Authorization', `Bearer ${user.token}`)
+      .send({ password: PASSWORD, code: codeFor(user.secret) });
+
+    const res = await request(app).post('/api/auth/login').send({ username: user.username, password: PASSWORD });
+
+    expect(res.status).toBe(200);
+    expect(res.body.token).toEqual(expect.any(String));
+    expect(res.body.requires_2fa).toBeUndefined();
+  });
+});
+
+describe('admin 2FA controls', () => {
+  let admin;
+  let member;
+
+  beforeAll(async () => {
+    admin = await makeUser('rootadmin');
+    // Only the very first account registered gets the admin role, and earlier
+    // describes in this file already claimed it. Promote explicitly, then
+    // re-issue the token so it carries the admin claim.
+    getDb().prepare("UPDATE users SET role = 'admin' WHERE id = ?").run(admin.id);
+    const relogin = await request(app)
+      .post('/api/auth/login')
+      .send({ username: admin.username, password: PASSWORD });
+    admin.token = relogin.body.token;
+
+    member = await makeUserWith2fa('lockedout');
+  });
+
+  it('shows 2FA status in the user list', async () => {
+    const res = await request(app).get('/api/admin/users').set('Authorization', `Bearer ${admin.token}`);
+
+    expect(res.status).toBe(200);
+    const row = res.body.find((u) => u.username === member.username);
+    expect(row.totp_enabled).toBeTruthy();
+  });
+
+  it('refuses a reset without the admin own password', async () => {
+    const res = await request(app)
+      .post(`/api/admin/users/${member.id}/2fa/reset`)
+      .set('Authorization', `Bearer ${admin.token}`)
+      .send({ password: 'WrongPass123' });
+
+    expect(res.status).toBe(401);
+  });
+
+  it('refuses a reset from a non-admin', async () => {
+    const res = await request(app)
+      .post(`/api/admin/users/${member.id}/2fa/reset`)
+      .set('Authorization', `Bearer ${member.token}`)
+      .send({ password: PASSWORD });
+
+    expect(res.status).toBe(403);
+  });
+
+  it('clears a locked-out user 2FA and logs it', async () => {
+    const res = await request(app)
+      .post(`/api/admin/users/${member.id}/2fa/reset`)
+      .set('Authorization', `Bearer ${admin.token}`)
+      .send({ password: PASSWORD });
+
+    expect(res.status).toBe(200);
+
+    const row = getDb()
+      .prepare('SELECT totp_enabled, totp_secret_encrypted FROM users WHERE id = ?')
+      .get(member.id);
+    expect(row.totp_enabled).toBeFalsy();
+    expect(row.totp_secret_encrypted).toBeNull();
+
+    const logged = getDb()
+      .prepare("SELECT * FROM audit_logs WHERE action = '2fa.admin_reset' AND resource_id = ?")
+      .all(member.id);
+    expect(logged.length).toBeGreaterThan(0);
+
+    // And the account can log in with just a password again.
+    const login = await request(app).post('/api/auth/login').send({ username: member.username, password: PASSWORD });
+    expect(login.body.token).toEqual(expect.any(String));
+  });
+});

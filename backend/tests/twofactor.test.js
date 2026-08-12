@@ -417,3 +417,120 @@ describe('code verification at login', () => {
     expect(rows).toHaveLength(0);
   });
 });
+
+describe('recovery codes at login', () => {
+  let user;
+
+  async function startLogin(username = user.username) {
+    const res = await request(app).post('/api/auth/login').send({ username, password: PASSWORD });
+    return res.body.challenge_token;
+  }
+
+  beforeEach(async () => {
+    user = await makeUserWith2fa(`recoverer-${Math.floor(Math.random() * 1e9)}`);
+  });
+
+  it('accepts a recovery code in place of a TOTP code', async () => {
+    const challenge = await startLogin();
+
+    const res = await request(app)
+      .post('/api/auth/login/2fa')
+      .send({ challenge_token: challenge, code: user.recoveryCodes[0] });
+
+    expect(res.status).toBe(200);
+    expect(res.body.token).toEqual(expect.any(String));
+  });
+
+  it('accepts a recovery code regardless of case or dashes', async () => {
+    const challenge = await startLogin();
+    const messy = user.recoveryCodes[1].toLowerCase().replace('-', '');
+
+    const res = await request(app).post('/api/auth/login/2fa').send({ challenge_token: challenge, code: messy });
+
+    expect(res.status).toBe(200);
+  });
+
+  it('consumes the code, so it cannot be used twice', async () => {
+    const code = user.recoveryCodes[2];
+
+    const first = await request(app)
+      .post('/api/auth/login/2fa')
+      .send({ challenge_token: await startLogin(), code });
+    expect(first.status).toBe(200);
+
+    const second = await request(app)
+      .post('/api/auth/login/2fa')
+      .send({ challenge_token: await startLogin(), code });
+    expect(second.status).toBe(401);
+  });
+
+  it('leaves the other codes usable', async () => {
+    await request(app)
+      .post('/api/auth/login/2fa')
+      .send({ challenge_token: await startLogin(), code: user.recoveryCodes[3] });
+
+    const res = await request(app)
+      .post('/api/auth/login/2fa')
+      .send({ challenge_token: await startLogin(), code: user.recoveryCodes[4] });
+
+    expect(res.status).toBe(200);
+  });
+
+  it('rejects a well-formed code that was never issued', async () => {
+    const res = await request(app)
+      .post('/api/auth/login/2fa')
+      .send({ challenge_token: await startLogin(), code: 'ZZZZZ-ZZZZZ' });
+
+    expect(res.status).toBe(401);
+  });
+
+  it('marks the code used rather than deleting it, for audit', async () => {
+    await request(app)
+      .post('/api/auth/login/2fa')
+      .send({ challenge_token: await startLogin(), code: user.recoveryCodes[5] });
+
+    const rows = getDb().prepare('SELECT used_at FROM recovery_codes WHERE user_id = ?').all(user.id);
+    expect(rows).toHaveLength(10);
+    expect(rows.filter((r) => r.used_at !== null)).toHaveLength(1);
+  });
+});
+
+describe('recovery code regeneration', () => {
+  let user;
+
+  beforeAll(async () => {
+    user = await makeUserWith2fa('regenerator');
+  });
+
+  it('requires the password', async () => {
+    const res = await request(app)
+      .post('/api/auth/2fa/recovery-codes')
+      .set('Authorization', `Bearer ${user.token}`)
+      .send({ password: 'WrongPass123', code: codeFor(user.secret) });
+
+    expect(res.status).toBe(401);
+  });
+
+  it('issues a fresh set and invalidates every old code', async () => {
+    getDb().prepare('UPDATE users SET totp_last_step = NULL WHERE id = ?').run(user.id);
+    const oldCode = user.recoveryCodes[0];
+
+    const res = await request(app)
+      .post('/api/auth/2fa/recovery-codes')
+      .set('Authorization', `Bearer ${user.token}`)
+      .send({ password: PASSWORD, code: codeFor(user.secret) });
+
+    expect(res.status).toBe(200);
+    expect(res.body.recovery_codes).toHaveLength(10);
+    expect(res.body.recovery_codes).not.toContain(oldCode);
+
+    const login = await request(app)
+      .post('/api/auth/login')
+      .send({ username: user.username, password: PASSWORD });
+    const stale = await request(app)
+      .post('/api/auth/login/2fa')
+      .send({ challenge_token: login.body.challenge_token, code: oldCode });
+
+    expect(stale.status).toBe(401);
+  });
+});

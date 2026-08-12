@@ -136,6 +136,56 @@ async function hashRecoveryCodes(codes) {
   );
 }
 
+/** Does this look like a recovery code rather than a 6-digit TOTP code? */
+function looksLikeRecoveryCode(code) {
+  return normalizeRecoveryCode(code).length === RECOVERY_GROUP_LEN * 2;
+}
+
+/**
+ * Check a recovery code and consume it.
+ *
+ * The indexed prefix narrows the lookup to a single unused row, so exactly one
+ * bcrypt comparison runs per attempt rather than one per outstanding code.
+ * Returns true only if a code matched and was marked used.
+ */
+async function consumeRecoveryCode(db, userId, code) {
+  const normalized = normalizeRecoveryCode(code);
+  const row = db
+    .prepare('SELECT * FROM recovery_codes WHERE user_id = ? AND code_prefix = ? AND used_at IS NULL')
+    .get(userId, recoveryPrefix(normalized));
+
+  if (!row) return false;
+  if (!(await bcrypt.compare(normalized, row.code_hash))) return false;
+
+  // Guard the update on used_at so two concurrent logins cannot both spend
+  // the same code.
+  const result = db
+    .prepare("UPDATE recovery_codes SET used_at = datetime('now') WHERE id = ? AND used_at IS NULL")
+    .run(row.id);
+
+  return result.changes === 1;
+}
+
+/**
+ * Swap in a pre-hashed recovery set. Synchronous so callers can run it inside
+ * their own transaction — better-sqlite3 transactions cannot await.
+ */
+function storeRecoveryCodes(db, userId, hashed) {
+  db.prepare('DELETE FROM recovery_codes WHERE user_id = ?').run(userId);
+  const insert = db.prepare('INSERT INTO recovery_codes (user_id, code_prefix, code_hash) VALUES (?, ?, ?)');
+  for (const { prefix, hash } of hashed) insert.run(userId, prefix, hash);
+}
+
+/** Replace a user's recovery codes, returning the new plaintext set. */
+async function replaceRecoveryCodes(db, userId) {
+  const codes = generateRecoveryCodes();
+  const hashed = await hashRecoveryCodes(codes);
+
+  db.transaction(() => storeRecoveryCodes(db, userId, hashed))();
+
+  return codes;
+}
+
 /**
  * Hash a challenge token for storage. The token is a high-entropy random
  * bearer credential, not a password, so a plain SHA-256 is the right tool —
@@ -177,6 +227,10 @@ module.exports = {
   hashChallengeToken,
   createChallenge,
   pruneExpiredChallenges,
+  looksLikeRecoveryCode,
+  consumeRecoveryCode,
+  storeRecoveryCodes,
+  replaceRecoveryCodes,
   RECOVERY_CODE_COUNT,
   generateSecret,
   buildUri,

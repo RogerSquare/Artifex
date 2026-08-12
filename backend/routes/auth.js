@@ -187,6 +187,41 @@ router.post('/login', async (req, res) => {
   }
 });
 
+// POST /api/auth/2fa/recovery-codes — reissue the recovery set.
+// Gated on password *and* a live code: whoever holds this endpoint can lock
+// the real owner out of their own fallback.
+router.post('/2fa/recovery-codes', requireAuth, async (req, res) => {
+  try {
+    const user = await reauthenticate(req, res);
+    if (!user) return undefined;
+
+    if (!user.totp_enabled) {
+      return res.status(400).json({ error: 'Two-factor authentication is not enabled' });
+    }
+
+    const secret = decryptSecret(user.totp_secret_encrypted);
+    const { valid } = twoFactor.verifyTotp(secret, user.username, req.body?.code);
+    if (!valid) {
+      return res.status(400).json({ error: 'That code is not valid. Check your authenticator and try again.' });
+    }
+
+    const codes = await twoFactor.replaceRecoveryCodes(getDb(), user.id);
+
+    audit.log({
+      userId: user.id,
+      username: user.username,
+      action: '2fa.codes_regenerated',
+      resourceType: 'user',
+      resourceId: user.id,
+      ip: req.ip,
+    });
+
+    return res.json({ success: true, recovery_codes: codes });
+  } catch (error) {
+    return handleTwoFactorError(error, req, res);
+  }
+});
+
 // POST /api/auth/login/2fa — exchange a challenge + code for a session token.
 router.post('/login/2fa', async (req, res) => {
   try {
@@ -213,12 +248,22 @@ router.post('/login/2fa', async (req, res) => {
       return reject();
     }
 
-    const secret = decryptSecret(user.totp_secret_encrypted);
-    const { valid, step } = twoFactor.verifyTotp(secret, user.username, code);
+    // A recovery code stands in for the authenticator when it is unavailable.
+    const usedRecoveryCode =
+      twoFactor.looksLikeRecoveryCode(code) && (await twoFactor.consumeRecoveryCode(db, user.id, code));
 
-    // A code from a step already spent is a replay, even though it is still
-    // arithmetically valid for the rest of its 30s window.
-    const replayed = valid && user.totp_last_step !== null && step <= user.totp_last_step;
+    let step = null;
+    let valid = usedRecoveryCode;
+    let replayed = false;
+
+    if (!usedRecoveryCode) {
+      const secret = decryptSecret(user.totp_secret_encrypted);
+      ({ valid, step } = twoFactor.verifyTotp(secret, user.username, code));
+
+      // A code from a step already spent is a replay, even though it is still
+      // arithmetically valid for the rest of its 30s window.
+      replayed = valid && user.totp_last_step !== null && step <= user.totp_last_step;
+    }
 
     if (!valid || replayed) {
       const attempts = challenge.attempts + 1;
@@ -242,17 +287,22 @@ router.post('/login/2fa', async (req, res) => {
 
     db.transaction(() => {
       db.prepare('DELETE FROM totp_challenges WHERE id = ?').run(challenge.id);
-      db.prepare('UPDATE users SET totp_last_step = ?, last_login = datetime(?) WHERE id = ?').run(
-        step,
-        new Date().toISOString(),
-        user.id
-      );
+      // A recovery code spends no time step, so leave totp_last_step alone.
+      if (usedRecoveryCode) {
+        db.prepare('UPDATE users SET last_login = datetime(?) WHERE id = ?').run(new Date().toISOString(), user.id);
+      } else {
+        db.prepare('UPDATE users SET totp_last_step = ?, last_login = datetime(?) WHERE id = ?').run(
+          step,
+          new Date().toISOString(),
+          user.id
+        );
+      }
     })();
 
     audit.log({
       userId: user.id,
       username: user.username,
-      action: '2fa.verify_success',
+      action: usedRecoveryCode ? '2fa.recovery_used' : '2fa.verify_success',
       resourceType: 'user',
       resourceId: user.id,
       ip: req.ip,
@@ -346,11 +396,7 @@ router.post('/2fa/activate', requireAuth, async (req, res) => {
           WHERE id = ?`
       ).run(user.totp_pending_secret_encrypted, step, user.id);
 
-      db.prepare('DELETE FROM recovery_codes WHERE user_id = ?').run(user.id);
-      const insert = db.prepare(
-        'INSERT INTO recovery_codes (user_id, code_prefix, code_hash) VALUES (?, ?, ?)'
-      );
-      for (const { prefix, hash } of hashed) insert.run(user.id, prefix, hash);
+      twoFactor.storeRecoveryCodes(db, user.id, hashed);
     })();
 
     audit.log({

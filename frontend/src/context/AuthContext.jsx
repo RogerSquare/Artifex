@@ -79,6 +79,16 @@ export function AuthProvider({ children }) {
 
   const cancelTwoFactor = useCallback(() => setChallengeToken(null), [])
 
+  // Re-read the current user, e.g. after 2FA is enabled or disabled.
+  const refreshUser = useCallback(async () => {
+    if (!token) return null
+    const res = await fetch(`${API_URL}/auth/me`, { headers: { Authorization: `Bearer ${token}` } })
+    if (!res.ok) return null
+    const data = await res.json()
+    setUser(data)
+    return data
+  }, [token])
+
   const register = useCallback(async (username, password, display_name) => {
     const res = await fetch(`${API_URL}/auth/register`, {
       method: 'POST',
@@ -105,7 +115,7 @@ export function AuthProvider({ children }) {
 
   return (
     <AuthContext.Provider value={{
-      user, token, authHeaders, loading, login, register, logout,
+      user, token, authHeaders, loading, login, register, logout, refreshUser,
       awaitingTwoFactor: !!challengeToken, verifyTwoFactor, cancelTwoFactor
     }}>
       {children}

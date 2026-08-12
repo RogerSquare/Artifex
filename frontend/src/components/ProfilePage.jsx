@@ -3,6 +3,7 @@ import { ArrowLeft, Image, Heart, Calendar, PencilSimple, Check, X, CircleNotch,
 import { API_URL, UPLOADS_URL } from '../config'
 import { useAuth } from '../context/AuthContext'
 import ImageCard from './ImageCard'
+import TwoFactorSettings from './TwoFactorSettings'
 
 export default function ProfilePage({ username, onBack, onSelectImage }) {
   const { user: currentUser, authHeaders } = useAuth()
@@ -189,6 +190,9 @@ export default function ProfilePage({ username, onBack, onSelectImage }) {
             </div>
           )}
         </div>
+
+        {/* Account security — own profile only */}
+        {isOwnProfile && <TwoFactorSettings />}
 
         {/* Public images grid */}
         {images.length > 0 ? (

@@ -272,3 +272,148 @@ describe('login split', () => {
     });
   });
 });
+
+describe('code verification at login', () => {
+  let user;
+
+  /** Password step only — returns the challenge token. */
+  async function startLogin(username = user.username) {
+    const res = await request(app).post('/api/auth/login').send({ username, password: PASSWORD });
+    expect(res.status).toBe(200);
+    return res.body.challenge_token;
+  }
+
+  /**
+   * Clear the spent-step marker, standing in for "the clock moved on".
+   *
+   * Every accepted code burns its 30s step, so back-to-back logins inside one
+   * window would otherwise be rejected as replays — correct in production,
+   * but it would make these tests depend on wall-clock timing.
+   */
+  function pretendTimePassed() {
+    getDb().prepare('UPDATE users SET totp_last_step = NULL WHERE id = ?').run(user.id);
+  }
+
+  beforeAll(async () => {
+    user = await makeUserWith2fa('verifier');
+  });
+
+  it('will not accept the code that was used to activate 2FA', async () => {
+    // Activation spends its step. Reusing that code to log in is a replay.
+    const fresh = await makeUserWith2fa('activation-replay');
+    const activationCode = codeFor(fresh.secret);
+
+    const login = await request(app)
+      .post('/api/auth/login')
+      .send({ username: fresh.username, password: PASSWORD });
+
+    const res = await request(app)
+      .post('/api/auth/login/2fa')
+      .send({ challenge_token: login.body.challenge_token, code: activationCode });
+
+    expect(res.status).toBe(401);
+  });
+
+  it('exchanges a valid code for a working session token', async () => {
+    pretendTimePassed();
+    const challenge = await startLogin();
+
+    const res = await request(app)
+      .post('/api/auth/login/2fa')
+      .send({ challenge_token: challenge, code: codeFor(user.secret) });
+
+    expect(res.status).toBe(200);
+    expect(res.body.token).toEqual(expect.any(String));
+    expect(res.body.user.username).toBe(user.username);
+
+    const me = await request(app).get('/api/auth/me').set('Authorization', `Bearer ${res.body.token}`);
+    expect(me.status).toBe(200);
+    expect(me.body.username).toBe(user.username);
+  });
+
+  it('records last_login only once the second factor is satisfied', async () => {
+    getDb().prepare('UPDATE users SET last_login = NULL WHERE id = ?').run(user.id);
+    pretendTimePassed();
+
+    const challenge = await startLogin();
+    await request(app)
+      .post('/api/auth/login/2fa')
+      .send({ challenge_token: challenge, code: codeFor(user.secret) });
+
+    const row = getDb().prepare('SELECT last_login FROM users WHERE id = ?').get(user.id);
+    expect(row.last_login).not.toBeNull();
+  });
+
+  it('consumes the challenge, so it cannot be replayed', async () => {
+    pretendTimePassed();
+    const challenge = await startLogin();
+
+    const first = await request(app)
+      .post('/api/auth/login/2fa')
+      .send({ challenge_token: challenge, code: codeFor(user.secret) });
+    expect(first.status).toBe(200);
+
+    const second = await request(app)
+      .post('/api/auth/login/2fa')
+      .send({ challenge_token: challenge, code: codeFor(user.secret) });
+    expect(second.status).toBe(401);
+  });
+
+  it('rejects a code that was already used, even inside its own time window', async () => {
+    pretendTimePassed();
+    const code = codeFor(user.secret);
+
+    const first = await startLogin();
+    expect(
+      (await request(app).post('/api/auth/login/2fa').send({ challenge_token: first, code })).status
+    ).toBe(200);
+
+    // Same code, fresh challenge, still within the 30s step.
+    const second = await startLogin();
+    const res = await request(app).post('/api/auth/login/2fa').send({ challenge_token: second, code });
+
+    expect(res.status).toBe(401);
+    expect(res.body.token).toBeUndefined();
+  });
+
+  it('rejects an unknown challenge token', async () => {
+    const res = await request(app)
+      .post('/api/auth/login/2fa')
+      .send({ challenge_token: 'a'.repeat(64), code: codeFor(user.secret) });
+
+    expect(res.status).toBe(401);
+  });
+
+  it('rejects an expired challenge', async () => {
+    const challenge = await startLogin();
+    getDb()
+      .prepare("UPDATE totp_challenges SET expires_at = datetime('now', '-1 second') WHERE user_id = ?")
+      .run(user.id);
+
+    const res = await request(app)
+      .post('/api/auth/login/2fa')
+      .send({ challenge_token: challenge, code: codeFor(user.secret) });
+
+    expect(res.status).toBe(401);
+  });
+
+  it('destroys the challenge after repeated wrong codes', async () => {
+    const challenge = await startLogin();
+
+    for (let i = 0; i < 5; i++) {
+      const res = await request(app)
+        .post('/api/auth/login/2fa')
+        .send({ challenge_token: challenge, code: '000000' });
+      expect(res.status).toBe(401);
+    }
+
+    // Even the correct code cannot rescue a burned challenge.
+    const res = await request(app)
+      .post('/api/auth/login/2fa')
+      .send({ challenge_token: challenge, code: codeFor(user.secret) });
+    expect(res.status).toBe(401);
+
+    const rows = getDb().prepare('SELECT * FROM totp_challenges WHERE user_id = ?').all(user.id);
+    expect(rows).toHaveLength(0);
+  });
+});

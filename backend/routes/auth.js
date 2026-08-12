@@ -187,6 +187,93 @@ router.post('/login', async (req, res) => {
   }
 });
 
+// POST /api/auth/login/2fa — exchange a challenge + code for a session token.
+router.post('/login/2fa', async (req, res) => {
+  try {
+    const db = getDb();
+    const { challenge_token: challengeToken, code } = req.body || {};
+
+    // One generic failure for every rejection below: an attacker should not
+    // learn whether the challenge was unknown, expired, burned, or the code
+    // simply wrong.
+    const reject = () => res.status(401).json({ error: 'Invalid or expired verification code' });
+
+    if (!challengeToken || !code) return reject();
+
+    twoFactor.pruneExpiredChallenges(db);
+
+    const challenge = db
+      .prepare("SELECT * FROM totp_challenges WHERE token_hash = ? AND expires_at > datetime('now')")
+      .get(twoFactor.hashChallengeToken(challengeToken));
+    if (!challenge) return reject();
+
+    const user = db.prepare('SELECT * FROM users WHERE id = ?').get(challenge.user_id);
+    if (!user || !user.totp_enabled || user.disabled) {
+      db.prepare('DELETE FROM totp_challenges WHERE id = ?').run(challenge.id);
+      return reject();
+    }
+
+    const secret = decryptSecret(user.totp_secret_encrypted);
+    const { valid, step } = twoFactor.verifyTotp(secret, user.username, code);
+
+    // A code from a step already spent is a replay, even though it is still
+    // arithmetically valid for the rest of its 30s window.
+    const replayed = valid && user.totp_last_step !== null && step <= user.totp_last_step;
+
+    if (!valid || replayed) {
+      const attempts = challenge.attempts + 1;
+      if (attempts >= twoFactor.MAX_CHALLENGE_ATTEMPTS) {
+        db.prepare('DELETE FROM totp_challenges WHERE id = ?').run(challenge.id);
+      } else {
+        db.prepare('UPDATE totp_challenges SET attempts = ? WHERE id = ?').run(attempts, challenge.id);
+      }
+
+      audit.log({
+        userId: user.id,
+        username: user.username,
+        action: '2fa.verify_failed',
+        resourceType: 'user',
+        resourceId: user.id,
+        details: replayed ? 'replayed code' : undefined,
+        ip: req.ip,
+      });
+      return reject();
+    }
+
+    db.transaction(() => {
+      db.prepare('DELETE FROM totp_challenges WHERE id = ?').run(challenge.id);
+      db.prepare('UPDATE users SET totp_last_step = ?, last_login = datetime(?) WHERE id = ?').run(
+        step,
+        new Date().toISOString(),
+        user.id
+      );
+    })();
+
+    audit.log({
+      userId: user.id,
+      username: user.username,
+      action: '2fa.verify_success',
+      resourceType: 'user',
+      resourceId: user.id,
+      ip: req.ip,
+    });
+
+    return res.json({
+      success: true,
+      token: jwt.sign({ id: user.id, username: user.username, role: user.role }, JWT_SECRET, { expiresIn: '7d' }),
+      user: {
+        id: user.id,
+        username: user.username,
+        display_name: user.display_name,
+        avatar: user.avatar || null,
+        role: user.role,
+      },
+    });
+  } catch (error) {
+    return handleTwoFactorError(error, req, res);
+  }
+});
+
 // GET /api/auth/me — get current user from token
 router.get('/me', requireAuth, (req, res) => {
   const db = getDb();

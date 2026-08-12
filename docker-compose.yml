@@ -12,6 +12,9 @@ services:
       - NODE_ENV=production
       - PORT=3002
       - JWT_SECRET=${JWT_SECRET:-}
+      # Encrypts TOTP secrets at rest. Unset = 2FA enrollment is refused.
+      # Losing this key locks out every enrolled account — back it up.
+      - ARTIFEX_ENCRYPTION_KEY=${ARTIFEX_ENCRYPTION_KEY:-}
       - INSTANCE_NAME=${INSTANCE_NAME:-Artifex Gallery}
       - PUBLIC_URL=${PUBLIC_URL:-}
       - FEDERATION_ENABLED=${FEDERATION_ENABLED:-true}

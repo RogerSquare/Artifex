@@ -24,10 +24,20 @@ process.env.NODE_ENV = 'test';
 const express = require('express');
 const cors = require('cors');
 
-function createApp() {
+/**
+ * Build a test app.
+ *
+ * Rate limiters are off by default: mounting them everywhere would make
+ * unrelated suites trip limits and fail intermittently. Pass
+ * { rateLimits: true } — together with ARTIFEX_TEST_RATE_LIMITS=1 — to
+ * exercise a limiter for real.
+ */
+function createApp({ rateLimits = false } = {}) {
   const app = express();
   app.use(cors({ origin: '*' }));
   app.use(express.json());
+
+  if (rateLimits) require('../lib/limiters').applyRateLimits(app);
 
   app.use('/api/auth', require('../routes/auth'));
   app.use('/api/images', require('../routes/images'));

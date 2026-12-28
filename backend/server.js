@@ -61,58 +61,11 @@ app.use(cors({
 app.use(express.json());
 
 // ─── Rate Limiting ───
-const rateLimit = require('express-rate-limit');
+// Limiter definitions live in lib/limiters.js so the test harness can mount
+// the real ones instead of asserting their config by inspection.
+const { applyRateLimits } = require('./lib/limiters');
 
-// Auth routes: strict — 10 attempts per 15 minutes per IP
-const authLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 10,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'Too many attempts. Please try again in 15 minutes.' },
-  skip: () => process.env.NODE_ENV === 'test',
-});
-
-// Upload routes: 20 uploads per minute per IP
-const uploadLimiter = rateLimit({
-  windowMs: 60 * 1000,
-  max: 20,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'Upload rate limit exceeded. Please wait a moment.' },
-  skip: () => process.env.NODE_ENV === 'test',
-});
-
-// General API: 200 requests per minute per IP. Federation routes are exempt
-// here — they carry direct-load media traffic and have their own limiter.
-const apiLimiter = rateLimit({
-  windowMs: 60 * 1000,
-  max: 200,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'Rate limit exceeded. Please slow down.' },
-  skip: (req) => process.env.NODE_ENV === 'test' || req.path.startsWith('/federation'),
-});
-
-// Federation: 300 requests per minute per IP. Under the direct-load model a
-// browser legitimately fetches dozens of remote thumbnails/previews per page
-// plus the 10s peer-health poll — the old 30/min starved the admin UI and
-// peers into 429s.
-const federationLimiter = rateLimit({
-  windowMs: 60 * 1000,
-  max: 300,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: 'Federation rate limit exceeded.' },
-  skip: () => process.env.NODE_ENV === 'test',
-});
-
-// Apply rate limits
-app.use('/api/auth/login', authLimiter);
-app.use('/api/auth/register', authLimiter);
-app.use('/api/images/upload', uploadLimiter);
-app.use('/api/federation', federationLimiter);
-app.use('/api/', apiLimiter);
+applyRateLimits(app);
 
 // API Documentation (Swagger UI)
 const swaggerUi = require('swagger-ui-express');

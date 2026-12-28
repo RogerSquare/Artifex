@@ -6,9 +6,17 @@
 const path = require('path');
 const os = require('os');
 const fs = require('fs');
+const crypto = require('crypto');
 
-// Set test DB path BEFORE any module loads
-const TEST_DB = path.join(os.tmpdir(), `artifex-test-${Date.now()}.db`);
+// Set test DB path BEFORE any module loads.
+// Date.now() alone collides: Jest runs suites in parallel workers, and two
+// starting in the same millisecond would share one database and corrupt each
+// other's fixtures. Adding the worker pid and random bytes makes the path
+// unique per suite.
+const TEST_DB = path.join(
+  os.tmpdir(),
+  `artifex-test-${Date.now()}-${process.pid}-${crypto.randomBytes(4).toString('hex')}.db`
+);
 process.env.ARTIFEX_DB_PATH = TEST_DB;
 process.env.NODE_ENV = 'test';
 
@@ -16,10 +24,20 @@ process.env.NODE_ENV = 'test';
 const express = require('express');
 const cors = require('cors');
 
-function createApp() {
+/**
+ * Build a test app.
+ *
+ * Rate limiters are off by default: mounting them everywhere would make
+ * unrelated suites trip limits and fail intermittently. Pass
+ * { rateLimits: true } — together with ARTIFEX_TEST_RATE_LIMITS=1 — to
+ * exercise a limiter for real.
+ */
+function createApp({ rateLimits = false } = {}) {
   const app = express();
   app.use(cors({ origin: '*' }));
   app.use(express.json());
+
+  if (rateLimits) require('../lib/limiters').applyRateLimits(app);
 
   app.use('/api/auth', require('../routes/auth'));
   app.use('/api/images', require('../routes/images'));

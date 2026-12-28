@@ -28,11 +28,13 @@ function PasswordStrength({ password }) {
 }
 
 export default function LoginPage({ onBack }) {
-  const { login, register } = useAuth()
+  const { login, register, awaitingTwoFactor, verifyTwoFactor, cancelTwoFactor } = useAuth()
   const [isRegister, setIsRegister] = useState(false)
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [displayName, setDisplayName] = useState('')
+  const [code, setCode] = useState('')
+  const [useRecoveryCode, setUseRecoveryCode] = useState(false)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
 
@@ -51,6 +53,99 @@ export default function LoginPage({ onBack }) {
     } finally {
       setLoading(false)
     }
+  }
+
+  const handleVerify = async (e) => {
+    e.preventDefault()
+    setError('')
+    setLoading(true)
+    try {
+      await verifyTwoFactor(code.trim())
+    } catch (err) {
+      setError(err.message)
+      setCode('')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  const backToPassword = () => {
+    cancelTwoFactor()
+    setCode('')
+    setPassword('')
+    setError('')
+    setUseRecoveryCode(false)
+  }
+
+  if (awaitingTwoFactor) {
+    return (
+      <div className="min-h-screen bg-bg flex items-center justify-center p-6">
+        <div className="w-full max-w-[340px]">
+          <div className="text-center mb-10">
+            <img src="/favicon.svg" alt="Artifex" className="w-16 h-16 mx-auto mb-5" />
+            <h1 className="text-[28px] font-bold text-text tracking-tight">Two-Step Verification</h1>
+            <p className="text-[15px] text-text-muted mt-1">
+              {useRecoveryCode
+                ? 'Enter one of your saved recovery codes'
+                : 'Enter the 6-digit code from your authenticator app'}
+            </p>
+          </div>
+
+          <form onSubmit={handleVerify} className="space-y-4">
+            {error && (
+              <div className="px-4 py-3 bg-red/10 rounded-xl text-[13px] text-red text-center font-medium">
+                {error}
+              </div>
+            )}
+
+            <div className="bg-bg-card rounded-2xl overflow-hidden">
+              <input
+                type="text"
+                value={code}
+                onChange={(e) => setCode(e.target.value)}
+                placeholder={useRecoveryCode ? 'XXXXX-XXXXX' : '000000'}
+                // One-time-code hints let phones offer the SMS/authenticator
+                // autofill affordance; recovery codes are alphanumeric so they
+                // get plain text handling instead.
+                inputMode={useRecoveryCode ? 'text' : 'numeric'}
+                autoComplete={useRecoveryCode ? 'off' : 'one-time-code'}
+                maxLength={useRecoveryCode ? 11 : 6}
+                className="w-full bg-transparent px-4 py-3.5 text-[15px] text-text placeholder:text-text-muted focus:outline-none text-center tracking-[0.3em]"
+                required
+                autoFocus
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={loading || !code.trim()}
+              className="w-full h-11 bg-accent hover:bg-accent-hover disabled:opacity-40 text-white rounded-xl text-[15px] font-semibold transition-all duration-200 flex items-center justify-center"
+            >
+              {loading ? <CircleNotch className="w-5 h-5 animate-spin" /> : 'Verify'}
+            </button>
+
+            <p className="text-center text-[13px] text-text-muted pt-2">
+              <button
+                type="button"
+                onClick={() => { setUseRecoveryCode(!useRecoveryCode); setCode(''); setError('') }}
+                className="text-accent hover:text-accent-hover font-medium transition-colors"
+              >
+                {useRecoveryCode ? 'Use your authenticator app' : 'Use a recovery code instead'}
+              </button>
+            </p>
+            <p className="text-center text-[13px] text-text-muted pt-1">
+              <button
+                type="button"
+                onClick={backToPassword}
+                className="text-text-secondary hover:text-text font-medium transition-colors"
+              >
+                Back to sign in
+              </button>
+            </p>
+          </form>
+        </div>
+      </div>
+    )
   }
 
   return (

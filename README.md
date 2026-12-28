@@ -117,6 +117,7 @@ Key environment variables:
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `JWT_SECRET` | Secret for signing auth tokens | Auto-generated on first run |
+| `ARTIFEX_ENCRYPTION_KEY` | Encrypts users' TOTP secrets at rest. 32 bytes, base64 or hex (`openssl rand -base64 32`). Unset means two-factor enrollment is refused; **losing it locks out every enrolled account**, so back it up with the database | — |
 | `PORT` | Backend server port | 3002 |
 | `FFMPEG_PATH` | Path to FFmpeg binary | System PATH |
 | `FFPROBE_PATH` | Path to FFprobe binary | System PATH |

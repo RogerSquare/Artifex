@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback } from 'react'
-import { ArrowLeft, Users, HardDrives, Image, FilmStrip, Heart, Shield, Trash, ArrowCounterClockwise, Prohibit, Key, CircleNotch, Check, ArrowClockwise, ShareNetwork, Globe, Plus, X, EyeSlash, SquaresFour, List, CaretDown, CaretRight } from '@phosphor-icons/react'
+import { ArrowLeft, Users, HardDrives, Image, FilmStrip, Heart, Shield, ShieldSlash, Trash, ArrowCounterClockwise, Prohibit, Key, CircleNotch, Check, ArrowClockwise, ShareNetwork, Globe, Plus, X, EyeSlash, SquaresFour, List, CaretDown, CaretRight } from '@phosphor-icons/react'
 import { API_URL } from '../config'
 import { useAuth } from '../context/AuthContext'
 import usePeerHealth from '../hooks/usePeerHealth'
@@ -223,6 +223,10 @@ function UsersTab({ authHeaders }) {
   const [resetPasswordId, setResetPasswordId] = useState(null)
   const [newPassword, setNewPassword] = useState('')
   const [confirmAction, setConfirmAction] = useState(null)
+  // Clearing someone's 2FA is gated on the acting admin's own password.
+  const [reset2faId, setReset2faId] = useState(null)
+  const [adminPassword, setAdminPassword] = useState('')
+  const [reset2faError, setReset2faError] = useState('')
 
   const fetchUsers = useCallback(async () => {
     try {
@@ -255,6 +259,24 @@ function UsersTab({ authHeaders }) {
     } catch {}
   }
 
+  const reset2fa = async (userId) => {
+    setReset2faError('')
+    try {
+      const res = await fetch(`${API_URL}/admin/users/${userId}/2fa/reset`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({ password: adminPassword }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok) return setReset2faError(data.error || 'Could not reset')
+      setReset2faId(null)
+      setAdminPassword('')
+      fetchUsers()
+    } catch {
+      setReset2faError('Could not reset')
+    }
+  }
+
   return (
     <>
       <div className="bg-bg-card rounded-2xl overflow-hidden divide-y divide-white/[0.04]">
@@ -269,6 +291,7 @@ function UsersTab({ authHeaders }) {
                   <span className="text-[14px] font-medium text-text">{u.display_name || u.username}</span>
                   <Badge color={u.role === 'admin' ? 'orange' : 'text-muted'}>{u.role}</Badge>
                   {u.disabled && <Badge color="red">Disabled</Badge>}
+                  {u.totp_enabled && <Badge color="green">2FA</Badge>}
                 </div>
                 <div className="flex items-center gap-3 mt-0.5 text-[11px] text-text-muted">
                   <span>@{u.username}</span>
@@ -280,11 +303,32 @@ function UsersTab({ authHeaders }) {
               <div className="flex items-center gap-1 shrink-0">
                 <button onClick={() => handleAction('role', u.id)} className="p-1.5 rounded-md text-text-muted hover:text-text hover:bg-white/[0.06] transition-all" title="Toggle role"><Shield className="w-4 h-4" /></button>
                 <button onClick={() => setResetPasswordId(resetPasswordId === u.id ? null : u.id)} className="p-1.5 rounded-md text-text-muted hover:text-text hover:bg-white/[0.06] transition-all" title="Reset password"><Key className="w-4 h-4" /></button>
+                {u.totp_enabled && (
+                  <button
+                    onClick={() => { setReset2faId(reset2faId === u.id ? null : u.id); setAdminPassword(''); setReset2faError('') }}
+                    className="p-1.5 rounded-md text-text-muted hover:text-yellow hover:bg-yellow/10 transition-all"
+                    title="Reset two-factor authentication"
+                  >
+                    <ShieldSlash className="w-4 h-4" />
+                  </button>
+                )}
                 <button onClick={() => handleAction('disable', u.id)} className={`p-1.5 rounded-md transition-all ${u.disabled ? 'text-green hover:bg-green/10' : 'text-text-muted hover:text-yellow hover:bg-yellow/10'}`} title={u.disabled ? 'Enable' : 'Disable'}><Prohibit className="w-4 h-4" /></button>
                 <button onClick={() => setConfirmAction({ type: 'purge', userId: u.id, username: u.username })} className="p-1.5 rounded-md text-text-muted hover:text-orange hover:bg-orange/10 transition-all" title="Purge data"><ArrowCounterClockwise className="w-4 h-4" /></button>
                 <button onClick={() => setConfirmAction({ type: 'delete', userId: u.id, username: u.username })} className="p-1.5 rounded-md text-text-muted hover:text-red hover:bg-red/10 transition-all" title="Delete account"><Trash className="w-4 h-4" /></button>
               </div>
             </div>
+            {reset2faId === u.id && (
+              <div className="mt-3 ml-12">
+                <p className="text-[12px] text-text-muted mb-2">
+                  Clears 2FA for <span className="text-text font-medium">@{u.username}</span>, letting them sign in with a password alone. Confirm with <span className="text-text font-medium">your</span> password.
+                </p>
+                <div className="flex items-center gap-2">
+                  <input type="password" value={adminPassword} onChange={e => setAdminPassword(e.target.value)} placeholder="Your password" className="h-8 flex-1 max-w-[240px] bg-bg-elevated rounded-lg px-3 text-[13px] text-text placeholder:text-text-muted focus:outline-none focus:ring-1 focus:ring-accent/30" autoFocus />
+                  <button onClick={() => reset2fa(u.id)} disabled={!adminPassword} className="h-8 px-3 bg-yellow text-white rounded-lg text-[12px] font-semibold hover:opacity-90 disabled:opacity-40 transition-all">Reset 2FA</button>
+                </div>
+                {reset2faError && <p className="text-[12px] text-red mt-1.5">{reset2faError}</p>}
+              </div>
+            )}
             {resetPasswordId === u.id && (
               <div className="flex items-center gap-2 mt-3 ml-12">
                 <input type="password" value={newPassword} onChange={e => setNewPassword(e.target.value)} placeholder="New password (min 8 chars)" className="h-8 flex-1 max-w-[240px] bg-bg-elevated rounded-lg px-3 text-[13px] text-text placeholder:text-text-muted focus:outline-none focus:ring-1 focus:ring-accent/30" autoFocus />

@@ -8,6 +8,8 @@ export function AuthProvider({ children }) {
   const [token, setToken] = useState(() => localStorage.getItem('galleryToken'))
   // Lazy init: if there's no token, we're not loading anything — skip the spinner.
   const [loading, setLoading] = useState(() => !!localStorage.getItem('galleryToken'))
+  // Held in memory only, never persisted — see login() below.
+  const [challengeToken, setChallengeToken] = useState(null)
 
   // Verify token on mount
   useEffect(() => {
@@ -28,6 +30,17 @@ export function AuthProvider({ children }) {
       .finally(() => setLoading(false))
   }, [token])
 
+  // Adopt a completed login. Guards on data.token: a requires_2fa response
+  // carries no token, and writing it unguarded used to persist the literal
+  // string "undefined" into localStorage.
+  const acceptSession = useCallback((data) => {
+    if (!data?.token) return null
+    localStorage.setItem('galleryToken', data.token)
+    setToken(data.token)
+    setUser(data.user)
+    return data.user
+  }, [])
+
   const login = useCallback(async (username, password) => {
     const res = await fetch(`${API_URL}/auth/login`, {
       method: 'POST',
@@ -37,11 +50,44 @@ export function AuthProvider({ children }) {
     const data = await res.json()
     if (!res.ok) throw new Error(data.error || 'Login failed')
 
-    localStorage.setItem('galleryToken', data.token)
-    setToken(data.token)
-    setUser(data.user)
-    return data.user
-  }, [])
+    // Second factor required — hold the challenge in memory only. It must not
+    // outlive the page: a refresh should send the user back to the password
+    // step rather than resume a half-finished login.
+    if (data.requires_2fa) {
+      setChallengeToken(data.challenge_token)
+      return { requires2fa: true }
+    }
+
+    return { requires2fa: false, user: acceptSession(data) }
+  }, [acceptSession])
+
+  // Complete a 2FA login with an authenticator code or a recovery code.
+  const verifyTwoFactor = useCallback(async (code) => {
+    if (!challengeToken) throw new Error('Your sign-in attempt expired. Please start again.')
+
+    const res = await fetch(`${API_URL}/auth/login/2fa`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ challenge_token: challengeToken, code })
+    })
+    const data = await res.json()
+    if (!res.ok) throw new Error(data.error || 'Verification failed')
+
+    setChallengeToken(null)
+    return acceptSession(data)
+  }, [challengeToken, acceptSession])
+
+  const cancelTwoFactor = useCallback(() => setChallengeToken(null), [])
+
+  // Re-read the current user, e.g. after 2FA is enabled or disabled.
+  const refreshUser = useCallback(async () => {
+    if (!token) return null
+    const res = await fetch(`${API_URL}/auth/me`, { headers: { Authorization: `Bearer ${token}` } })
+    if (!res.ok) return null
+    const data = await res.json()
+    setUser(data)
+    return data
+  }, [token])
 
   const register = useCallback(async (username, password, display_name) => {
     const res = await fetch(`${API_URL}/auth/register`, {
@@ -52,16 +98,14 @@ export function AuthProvider({ children }) {
     const data = await res.json()
     if (!res.ok) throw new Error(data.error || 'Registration failed')
 
-    localStorage.setItem('galleryToken', data.token)
-    setToken(data.token)
-    setUser(data.user)
-    return data.user
-  }, [])
+    return acceptSession(data)
+  }, [acceptSession])
 
   const logout = useCallback(() => {
     localStorage.removeItem('galleryToken')
     setToken(null)
     setUser(null)
+    setChallengeToken(null)
   }, [])
 
   // Helper to get auth headers for API calls — memoized so consumers that use
@@ -70,7 +114,10 @@ export function AuthProvider({ children }) {
   const authHeaders = useMemo(() => token ? { Authorization: `Bearer ${token}` } : {}, [token])
 
   return (
-    <AuthContext.Provider value={{ user, token, authHeaders, loading, login, register, logout }}>
+    <AuthContext.Provider value={{
+      user, token, authHeaders, loading, login, register, logout, refreshUser,
+      awaitingTwoFactor: !!challengeToken, verifyTwoFactor, cancelTwoFactor
+    }}>
       {children}
     </AuthContext.Provider>
   )

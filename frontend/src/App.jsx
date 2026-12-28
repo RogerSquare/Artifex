@@ -21,6 +21,7 @@ import StatsDashboard from './components/StatsDashboard'
 import ErrorBoundary from './components/ErrorBoundary'
 import { useAuth } from './context/AuthContext'
 import { API_URL, UPLOADS_URL } from './config'
+import { filterAcceptedFiles, summarizeOutcomes, uploadFilesInBatches } from './lib/uploadImages'
 
 function App() {
   const { user, authHeaders, loading: authLoading } = useAuth()
@@ -28,7 +29,7 @@ function App() {
   const [galleryImages, setGalleryImages] = useState([])
   const [showUpload, setShowUpload] = useState(false)
   const [pastedFiles, setPastedFiles] = useState(null)
-  const [pasteToast, setPasteToast] = useState(false)
+  const [toast, setToast] = useState(null)
   const [showImport, setShowImport] = useState(false)
   const [refreshKey, setRefreshKey] = useState(0)
   const [filters, setFilters] = useState({})
@@ -52,6 +53,7 @@ function App() {
   const [libraryTab, setLibraryTab] = useState('favorites') // 'favorites' | 'collections'
   const [dragOverGrid, setDragOverGrid] = useState(false)
   const dragCounter = useRef(0)
+  const toastTimer = useRef(null)
   const [currentPage, setCurrentPage] = useState('gallery') // 'gallery' | 'admin' | 'theme' | 'profile'
   const [profileUsername, setProfileUsername] = useState(null)
   const [theme, setTheme] = useState(() => localStorage.getItem('galleryTheme') || 'midnight')
@@ -63,6 +65,14 @@ function App() {
   // Safe mode: blur NSFW-flagged items in grids (per-browser, default on)
   const [blurNsfw, setBlurNsfw] = useState(() => localStorage.getItem('galleryBlurNsfw') !== 'false')
   const searchDebounce = useRef(null)
+
+  const showToast = useCallback((message, duration = 2000) => {
+    setToast(message)
+    clearTimeout(toastTimer.current)
+    toastTimer.current = setTimeout(() => setToast(null), duration)
+  }, [])
+
+  useEffect(() => () => clearTimeout(toastTimer.current), [])
 
   // Apply theme to <html> element
   useEffect(() => {
@@ -219,12 +229,11 @@ function App() {
       e.preventDefault()
       setPastedFiles(imageFiles)
       setShowUpload(true)
-      setPasteToast(true)
-      setTimeout(() => setPasteToast(false), 2000)
+      showToast('Image pasted')
     }
     window.addEventListener('paste', handlePaste)
     return () => window.removeEventListener('paste', handlePaste)
-  }, [showUpload, selectedImage])
+  }, [showUpload, selectedImage, showToast])
 
   const handleSelectImage = useCallback((image) => {
     // Remote images already carry full synced metadata — refetching by id
@@ -451,18 +460,27 @@ function App() {
             e.preventDefault()
             dragCounter.current = 0
             setDragOverGrid(false)
-            const files = Array.from(e.dataTransfer.files).filter(f => {
-              const ext = f.name.toLowerCase().split('.').pop()
-              return ['png','jpg','jpeg','webp','mp4','webm','mov'].includes(ext)
-            })
-            if (files.length === 0) return
+            // Same validation and batching as the Upload modal — both paths go
+            // through lib/uploadImages so they can't drift apart again.
+            const dropped = Array.from(e.dataTransfer.files)
+            const files = filterAcceptedFiles(dropped)
+            const rejected = dropped.length - files.length
+            if (files.length === 0) {
+              if (rejected > 0) showToast(`${rejected} file${rejected === 1 ? '' : 's'} skipped — unsupported type or over 500MB`)
+              return
+            }
+
             // Upload directly without opening the modal
-            const formData = new FormData()
-            files.forEach(f => formData.append('images', f))
-            try {
-              await fetch(`${API_URL}/images/upload`, { method: 'POST', body: formData, headers: authHeaders })
-              setRefreshKey(prev => prev + 1)
-            } catch { /* ignore */ }
+            const outcomes = await uploadFilesInBatches(files, { authHeaders })
+            const { uploaded, duplicates, failed } = summarizeOutcomes(outcomes)
+            if (uploaded > 0) setRefreshKey(prev => prev + 1)
+
+            const parts = []
+            if (uploaded > 0) parts.push(`${uploaded} uploaded`)
+            if (duplicates > 0) parts.push(`${duplicates} skipped`)
+            if (failed > 0) parts.push(`${failed} failed`)
+            if (rejected > 0) parts.push(`${rejected} unsupported`)
+            showToast(parts.join(' · ') || 'Nothing uploaded', failed > 0 ? 4000 : 2000)
           }}
         >
           <div className="flex items-center gap-2 mb-4">
@@ -633,10 +651,10 @@ function App() {
 
       {showUpload && <UploadZone onClose={() => { setShowUpload(false); setPastedFiles(null) }} onUploadComplete={handleUploadComplete} authHeaders={authHeaders} initialFiles={pastedFiles} />}
 
-      {/* Paste toast */}
-      {pasteToast && (
+      {/* Transient status toast — paste confirmation, upload results */}
+      {toast && (
         <div className="fixed top-16 left-1/2 -translate-x-1/2 z-[60] px-4 py-2 bg-bg-elevated/90 backdrop-blur-xl rounded-full shadow-lg border border-white/[0.08] text-[13px] font-medium text-text animate-fade-in">
-          Image pasted
+          {toast}
         </div>
       )}
       {showImport && <ImportModal onClose={() => setShowImport(false)} onImportComplete={handleUploadComplete} />}
